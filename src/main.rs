@@ -1969,8 +1969,8 @@ fn viewer_loop(
         picker.protocol_type() == ratatui_image::picker::ProtocolType::Kitty,
         tmux,
     );
-    // Fixed process-owned slots bound terminal memory and permit upload-free
-    // revisits. Reusing an evicted slot replaces its terminal image atomically.
+    // Fixed process-owned slots bound terminal memory. Cached PNG bytes avoid
+    // re-encoding, but revisits renew terminal residency (no receipt tracking).
     let mut free_image_ids: Vec<_> = (0..40)
         .rev()
         .map(|slot| {
@@ -2437,6 +2437,9 @@ fn viewer_loop(
                 // editor owns focus. Always ensure residency before drawing;
                 // upload() is a no-op while the terminal cache is valid.
                 if let Some(DisplayImage::Kitty(image)) = &app.image {
+                    if replace_image {
+                        image.invalidate_residency();
+                    }
                     image.upload(stdout)?;
                 }
                 if replace_image {

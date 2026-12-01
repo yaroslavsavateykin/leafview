@@ -72,9 +72,10 @@ set -g allow-passthrough on
 set -g focus-events on
 ```
 
-The first display transmits PNG data; revisiting cached views uses terminal-side
-images without retransmitting them. Network throughput still bounds cold-page
-latency. Reattaching from another client invalidates upload state on focus;
+Each newly presented view transmits PNG data once, including cached page/zoom
+revisits: a successful write is not proof that the terminal retained an image.
+Cached PNG bytes avoid re-encoding; idle UI redraws do not retransmit them.
+Network throughput still bounds page-change latency. Reattaching from another client invalidates upload state on focus;
 press `r` if focus forwarding is unavailable. A metadata worker also watches
 client identity, pane zoom/copy-mode visibility and layout changes every 200 ms;
 returning to a visible pane or changing clients triggers cache recovery.

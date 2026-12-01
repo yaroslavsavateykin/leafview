@@ -127,7 +127,9 @@ impl CompilerProcess {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        let result = serde_json::from_reader(std::fs::File::open(reply)?)?;
+        let result = serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(
+            reply,
+        )?))?;
         Ok((result, output))
     }
 }

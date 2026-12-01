@@ -83,6 +83,14 @@ for wrapped in (False, True):
             output.clear()
             pump(.7)
             assert b'f=100,t=d' not in output, 'page was retransmitted after settling'
+            # Return to an already encoded page: terminal data may have been
+            # lost even though the local PNG cache remains intact.
+            os.write(master, b'k')
+            pump(1)
+            assert output.count(b'f=100,t=d') == 1, 'cached page did not renew residency once'
+            output.clear()
+            pump(.7)
+            assert b'f=100,t=d' not in output, 'cached page kept retransmitting'
             if wrapped:
                 # Change client while the window remains active, without focus.
                 state.write_text('1|0|0|0|14|200|/dev/pts/3|1|layout\n')
@@ -96,6 +104,15 @@ for wrapped in (False, True):
                 state.write_text('1|0|0|0|14|200|/dev/pts/3|1|layout\n')
                 pump(1)
                 assert b'f=100,t=d' in output, 'unzoom without focus lost the image'
+                state.write_text('1|0|0|0|14|200|/dev/pts/3|1|layout|0\n')
+                pump(.4)
+                output.clear()
+                state.write_text('1|0|0|0|14|200|/dev/pts/3|1|layout|101672\n')
+                pump(1)
+                assert b'f=100,t=d' in output, 'discarded tmux output was never recovered'
+                output.clear()
+                pump(1)
+                assert b'f=100,t=d' not in output, 'unchanged loss counter caused repeated uploads'
             output.clear()
             os.write(master, b'\x1b[O')  # hidden tmux window
             pump(.3)

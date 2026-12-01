@@ -349,7 +349,12 @@ pub fn serve() -> Result<()> {
         let reply = compiler.compile(request);
         let path = reply_path(&request_output);
         let temporary = path.with_extension("pending");
-        serde_json::to_writer(std::fs::File::create(&temporary)?, &reply)?;
+        // Source maps can contain tens of thousands of glyphs. Without a
+        // buffer serde writes each JSON token directly to the file, making IPC
+        // much slower than a warm incremental compilation.
+        let mut writer = std::io::BufWriter::new(std::fs::File::create(&temporary)?);
+        serde_json::to_writer(&mut writer, &reply)?;
+        std::io::Write::flush(&mut writer)?;
         std::fs::rename(temporary, path)?;
     }
     Ok(())

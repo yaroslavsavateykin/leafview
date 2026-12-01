@@ -64,6 +64,12 @@ impl KittyImage {
     pub fn id(&self) -> u32 {
         self.id
     }
+    /// Cached PNG bytes remain useful, but a previous write is not proof that
+    /// the terminal still holds this image. Renew residency on presentation of
+    /// a new frame, not on every UI redraw or encoder-cache lookup.
+    pub fn invalidate_residency(&self) {
+        self.sent.store(0, Ordering::SeqCst);
+    }
     pub fn lease(&self) -> std::sync::Weak<AtomicU64> {
         std::sync::Arc::downgrade(&self.sent)
     }
@@ -631,6 +637,14 @@ mod tests {
         let commands = String::from_utf8_lossy(&wire);
         assert!(commands.contains("f=100"));
         assert!(commands.find("a=d,d=I,i=123").unwrap() < commands.find("a=T,U=1").unwrap());
+        wire.clear();
+        replay.upload(&mut wire).unwrap();
+        assert!(wire.is_empty());
+        // Revisiting an encoded frame must repair lost terminal residency,
+        // without re-encoding bytes or repeatedly uploading on idle redraws.
+        replay.invalidate_residency();
+        replay.upload(&mut wire).unwrap();
+        assert!(String::from_utf8_lossy(&wire).contains("f=100"));
         wire.clear();
         replay.upload(&mut wire).unwrap();
         assert!(wire.is_empty());
