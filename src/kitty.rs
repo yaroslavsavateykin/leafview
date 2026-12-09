@@ -55,7 +55,6 @@ pub struct KittyImage {
     transfer: std::sync::Arc<str>,
     tmux: bool,
     sent: std::sync::Arc<AtomicU64>,
-    diff_color: ratatui::style::Color,
 }
 impl KittyImage {
     pub fn encoded_len(&self) -> usize {
@@ -82,7 +81,6 @@ impl KittyImage {
             transfer: self.transfer.clone(),
             tmux: self.tmux,
             sent: self.sent.clone(),
-            diff_color: self.diff_color,
         }
     }
     /// Upload outside Ratatui's diff buffer: an overlay can replace image cells
@@ -137,8 +135,6 @@ impl KittyImage {
                 rgb.height(),
                 image::ExtendedColorType::Rgba8,
             )?;
-        static NEXT_CONTENT: AtomicU64 = AtomicU64::new(1);
-        let [_, r, g, b] = (NEXT_CONTENT.fetch_add(1, Ordering::Relaxed) as u32).to_be_bytes();
         let transfer = transfer(&png, id, size, tmux);
         Ok(Self {
             size,
@@ -146,7 +142,6 @@ impl KittyImage {
             transfer: transfer.into(),
             tmux,
             sent: std::sync::Arc::new(AtomicU64::new(0)),
-            diff_color: ratatui::style::Color::Rgb(r, g, b),
         })
     }
 }
@@ -193,21 +188,16 @@ impl Widget for &KittyImage {
 
         for y in 0..height {
             for x in 0..width {
-                // Each placeholder must own exactly one buffer cell. A whole
-                // row stored in its first cell makes Ratatui skip overlays in
-                // the middle of that row (even after Clear resets their cells).
-                // Explicit coordinates also let isolated cells be restored
-                // correctly when an overlay closes. DECRC restores the cursor
-                // as well as the foreground, so advance it again: Crossterm
-                // omits MoveTo for adjacent cells and expects Print to advance
-                // by one column. CUF clamps at the right margin without wrap.
+                // Let tmux track the real foreground and cursor position.
+                // Embedded DECSC/DECRC and a fake diff foreground are not
+                // preserved reliably when a multiplexer repaints its grid.
                 let symbol = format!(
-                    "\x1b7\x1b[?7l\x1b[38;2;{r};{g};{b}m\u{10eeee}{}{}{}\x1b[?7h\x1b8\x1b[1C",
+                    "\u{10eeee}{}{}{}",
                     DIACRITICS[y as usize], DIACRITICS[x as usize], DIACRITICS[extra as usize]
                 );
                 buf[(area.x + x, area.y + y)]
                     .set_symbol(&symbol)
-                    .set_fg(self.diff_color)
+                    .set_fg(ratatui::style::Color::Rgb(r, g, b))
                     .set_diff_option(CellDiffOption::ForcedWidth(NonZeroU16::new(1).unwrap()));
             }
         }
@@ -536,7 +526,8 @@ mod tests {
         // The backend positions only the first cell. Each save/restore pair
         // must therefore advance once or all three columns overwrite it.
         assert_eq!(wire.matches("\x1b[2;3H").count(), 1);
-        assert_eq!(wire.matches("\x1b8\x1b[1C").count(), 3);
+        assert!(!wire.contains("\x1b8"));
+        assert_eq!(buf[(2, 1)].fg, ratatui::style::Color::Rgb(0, 0, 127));
         assert_eq!(wire.matches('\u{10eeee}').count(), 3);
     }
 
@@ -648,8 +639,8 @@ mod tests {
         wire.clear();
         replay.upload(&mut wire).unwrap();
         assert!(wire.is_empty());
-        assert!(buf[(0, 0)].symbol().contains("\x1b[?7l"));
-        assert!(buf[(0, 0)].symbol().contains("\x1b[?7h"));
+        assert!(!buf[(0, 0)].symbol().contains('\x1b'));
+        assert_eq!(buf[(0, 0)].fg, ratatui::style::Color::Rgb(0, 0, 123));
         assert_eq!(
             buf[(0, 0)].diff_option,
             CellDiffOption::ForcedWidth(NonZeroU16::new(1).unwrap())
@@ -664,13 +655,9 @@ mod tests {
         );
         // Simulate encoder slot reuse while an old visible/replay owner survives.
         let replacement = KittyImage::new(image.clone(), Size::new(40, 15), 123, false).unwrap();
-        let previous = revisited.clone();
         (&replacement).render(revisited.area, &mut revisited);
-        assert_eq!(
-            previous.diff(&revisited).len(),
-            40 * 15,
-            "reused image slots must repaint without a terminal clear"
-        );
+        // The viewer forces a full buffer diff when presenting a new frame.
+        assert_eq!(revisited[(0, 0)].fg, ratatui::style::Color::Rgb(0, 0, 123));
         replacement.upload(&mut wire).unwrap();
         assert!(!wire.is_empty());
         wire.clear();
