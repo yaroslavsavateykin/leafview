@@ -44,12 +44,16 @@ impl Picker {
                     .filter_map(|entry| {
                         let kind = entry.file_type().ok()?;
                         let path = entry.path();
-                        let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+                        let ext = path
+                            .extension()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
                         let allowed = if self.target == Target::Preview {
-                            matches!(ext, "pdf" | "typ")
+                            matches!(ext.as_str(), "pdf" | "typ" | "png" | "jpg" | "jpeg" | "svg")
                         } else {
                             matches!(
-                                ext,
+                                ext.as_str(),
                                 "typ"
                                     | "rs"
                                     | "py"
@@ -248,7 +252,7 @@ mod tests {
     #[test]
     fn targets_filter_and_search_independently() {
         let dir = tempfile::tempdir().unwrap();
-        for name in ["a.typ", "b.pdf", "c.rs"] {
+        for name in ["a.typ", "b.pdf", "c.rs", "d.png"] {
             std::fs::write(dir.path().join(name), "").unwrap();
         }
         let mut source = Picker::new(dir.path(), Target::Editor);
@@ -259,7 +263,11 @@ mod tests {
             Some(dir.path().join("c.rs"))
         );
         let preview = Picker::new(dir.path(), Target::Preview);
-        assert_eq!(preview.entries.len(), 2);
+        assert_eq!(preview.entries.len(), 3);
+        assert!(preview
+            .entries
+            .iter()
+            .any(|p| p.extension().unwrap() == "png"));
         assert!(!preview
             .entries
             .iter()

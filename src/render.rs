@@ -1,6 +1,6 @@
 //! Single-slot latest-wins mailbox, byte-bounded cache and cancellable Poppler jobs.
 use crate::{
-    document::Document,
+    document::{Document, DocumentKind},
     view::{crop_bounds, Viewport},
 };
 use anyhow::{Context, Result};
@@ -185,9 +185,13 @@ impl Renderer {
                                 stopped.load(Ordering::SeqCst)
                                     || generation.load(Ordering::SeqCst) != started_generation
                             };
-                            if let Ok(image) =
-                                rasterize(doc.snapshot_path(), key.page, key.width, cancelled)
-                            {
+                            if let Ok(image) = rasterize(
+                                doc.kind,
+                                doc.snapshot_path(),
+                                key.page,
+                                key.width,
+                                cancelled,
+                            ) {
                                 if !cancelled() {
                                     cache
                                         .lock()
@@ -216,7 +220,8 @@ impl Renderer {
                 let raster_cancelled =
                     || ws.load(Ordering::SeqCst) || *desired_raster.lock().unwrap() != Some(key);
                 let result =
-                    cached(&wc, key, req.doc.snapshot_path(), &raster_cancelled).map(|r| {
+                    cached(&wc, key, req.doc.kind, req.doc.snapshot_path(), &raster_cancelled)
+                        .map(|r| {
                         let (sx, sy) = req.destination.as_ref().map_or((req.x, req.y), |d| {
                             d.offsets((r.width(), r.height()), (req.x, req.y))
                         });
@@ -315,10 +320,10 @@ impl Renderer {
                             attempted.extend(pair.iter().copied());
                             rayon::scope(|scope| {
                                 for &target in &pair {
-                                    let (cache, cancelled, path) =
-                                        (&cache, &cancelled, req.doc.snapshot_path());
+                                    let (cache, cancelled, path, kind) =
+                                        (&cache, &cancelled, req.doc.snapshot_path(), req.doc.kind);
                                     scope.spawn(move |_| {
-                                        let _ = prefetch(cache, target, center, path, cancelled);
+                                        let _ = prefetch(cache, target, center, kind, path, cancelled);
                                     });
                                 }
                             });
@@ -433,6 +438,7 @@ fn prefetch(
     cache: &Mutex<Cache>,
     key: Key,
     current: Key,
+    kind: DocumentKind,
     path: &Path,
     cancelled: &(impl Fn() -> bool + Sync),
 ) -> Result<()> {
@@ -454,7 +460,7 @@ fn prefetch(
             return Ok(());
         }
     }
-    let image = Arc::new(rasterize(path, key.page, key.width, cancelled)?);
+    let image = Arc::new(rasterize(kind, path, key.page, key.width, cancelled)?);
     if !cancelled() {
         cache.lock().unwrap().insert_prefetched(key, image);
     }
@@ -464,6 +470,7 @@ fn prefetch(
 fn cached(
     cache: &Mutex<Cache>,
     key: Key,
+    kind: DocumentKind,
     path: &Path,
     cancelled: &(impl Fn() -> bool + Sync),
 ) -> Result<Arc<DynamicImage>> {
@@ -471,7 +478,7 @@ fn cached(
         return Ok(image);
     }
     let started = std::time::Instant::now();
-    let image = Arc::new(rasterize(path, key.page, key.width, cancelled)?);
+    let image = Arc::new(rasterize(kind, path, key.page, key.width, cancelled)?);
     if std::env::var_os("LEAFVIEW_PERF").is_some() {
         crate::diagnostics::log(format_args!(
             "leafview raster page={} width={} elapsed_ms={:.2}",
@@ -486,6 +493,18 @@ fn cached(
     Ok(image)
 }
 fn rasterize(
+    kind: DocumentKind,
+    path: &Path,
+    page: u32,
+    width: u32,
+    cancelled: impl Fn() -> bool,
+) -> Result<DynamicImage> {
+    match kind {
+        DocumentKind::Image(image) => crate::images::rasterize(image, path, width, cancelled),
+        DocumentKind::Pdf => rasterize_pdf(path, page, width, cancelled),
+    }
+}
+fn rasterize_pdf(
     path: &Path,
     page: u32,
     width: u32,
@@ -604,10 +623,10 @@ mod tests {
                 width: 1800,
             };
             let started = Instant::now();
-            let raster = cached(&cache, key, doc.snapshot_path(), &|| false).unwrap();
+            let raster = cached(&cache, key, doc.kind, doc.snapshot_path(), &|| false).unwrap();
             let cold = started.elapsed();
             let started = Instant::now();
-            let _ = cached(&cache, key, doc.snapshot_path(), &|| false).unwrap();
+            let _ = cached(&cache, key, doc.kind, doc.snapshot_path(), &|| false).unwrap();
             let warm = started.elapsed();
             let started = Instant::now();
             let crop = raster.crop_imm(0, 0, raster.width(), raster.height().min(900));
@@ -646,13 +665,13 @@ mod tests {
                 width: 1000,
             };
             let start = Instant::now();
-            let raster = cached(&cache, key, doc.snapshot_path(), &|| false).unwrap();
+            let raster = cached(&cache, key, doc.kind, doc.snapshot_path(), &|| false).unwrap();
             let render_decode = start.elapsed();
             let start = Instant::now();
             for _ in 0..1000 {
                 assert!(Arc::ptr_eq(
                     &raster,
-                    &cached(&cache, key, doc.snapshot_path(), &|| false).unwrap()
+                    &cached(&cache, key, doc.kind, doc.snapshot_path(), &|| false).unwrap()
                 ));
             }
             let hits = start.elapsed();
@@ -675,7 +694,9 @@ mod tests {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/links.pdf");
         let index = crate::links::LinkIndex::extract(&path).unwrap();
         for page in [0, 2, 3, 4] {
-            let raster = rasterize(&path, page, 600, || false).unwrap().to_rgb8();
+            let raster = rasterize(DocumentKind::Pdf, &path, page, 600, || false)
+                .unwrap()
+                .to_rgb8();
             let links = index.pages[page as usize].as_ref().unwrap();
             let r = links.links[0].bounds;
             let (u, v) = links
@@ -694,7 +715,7 @@ mod tests {
     }
     #[test]
     fn raster_and_cache() {
-        let img = Arc::new(rasterize(&fixture(), 1, 800, || false).unwrap());
+        let img = Arc::new(rasterize(DocumentKind::Pdf, &fixture(), 1, 800, || false).unwrap());
         assert_eq!(img.width(), 800);
         assert!(img.height() > 800);
         let size = img.as_bytes().len();
@@ -869,6 +890,31 @@ mod tests {
             "foreground cold raster+crop: {cold:?}; prefetched +5% zoom+crop: {:?}",
             start.elapsed()
         );
+    }
+    #[test]
+    fn image_document_renders_through_renderer() {
+        use std::time::Duration;
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/photo.jpg");
+        let doc = Arc::new(Document::open(&path, 1).unwrap());
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let renderer = Renderer::new(tx).unwrap();
+        renderer.request(Request {
+            generation: 0,
+            destination: None,
+            doc,
+            page: 0,
+            width: 100,
+            viewport: Viewport {
+                width: 100,
+                height: 75,
+            },
+            x: 0,
+            y: 0,
+        });
+        let result = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let image = result.image.expect("image rasterizes");
+        assert_eq!((image.width(), image.height()), (100, 75));
+        drop(renderer);
     }
     #[test]
     fn hover_hint_warms_cache() {

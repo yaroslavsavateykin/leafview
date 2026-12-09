@@ -1,4 +1,5 @@
-//! PDF-only, lazy directory browser and bounded persistent recent-file history.
+//! Lazy directory browser for PDFs, Typst sources and images, plus a bounded
+//! persistent recent-file history.
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     layout::{Constraint, Layout, Rect},
@@ -10,6 +11,8 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
+
+const IMAGE_COLOR: Color = Color::Rgb(196, 141, 221);
 
 #[derive(Clone)]
 struct Entry {
@@ -464,6 +467,8 @@ impl Files {
                     Style::default()
                         .fg(if is_pdf(path) {
                             Color::Rgb(224, 182, 112)
+                        } else if is_image(path) {
+                            IMAGE_COLOR
                         } else {
                             Color::Rgb(128, 179, 237)
                         })
@@ -541,7 +546,7 @@ impl Files {
         self.state.select(Some(self.selected));
         let active = self.focused && !self.recent_focused;
         let list = List::new(items)
-            .block(panel_block("PDF tree", active))
+            .block(panel_block("Files", active))
             .style(Style::default().bg(Color::Rgb(25, 29, 36)))
             .highlight_style(
                 Style::default()
@@ -573,6 +578,8 @@ fn tree_entry_style(
         }
     } else if is_pdf(&entry.path) {
         Color::Rgb(224, 182, 112)
+    } else if is_image(&entry.path) {
+        IMAGE_COLOR
     } else {
         Color::Rgb(128, 179, 237)
     };
@@ -647,10 +654,19 @@ fn contains_pdf(
     }
 }
 fn is_document(path: &Path) -> bool {
-    is_pdf(path)
-        || path
-            .extension()
-            .is_some_and(|s| s.eq_ignore_ascii_case("typ"))
+    is_pdf(path) || is_image(path) || is_typst(path)
+}
+fn is_image(path: &Path) -> bool {
+    path.extension().is_some_and(|s| {
+        matches!(
+            s.to_str().map(str::to_ascii_lowercase).as_deref(),
+            Some("png" | "jpg" | "jpeg" | "svg")
+        )
+    })
+}
+fn is_typst(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|s| s.eq_ignore_ascii_case("typ"))
 }
 fn is_pdf(path: &Path) -> bool {
     path.extension()
@@ -739,13 +755,15 @@ mod tests {
     }
 
     #[test]
-    fn tree_is_pdf_typst_sorted_and_lazy() {
+    fn tree_is_pdf_typst_image_sorted_and_lazy() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("chapter")).unwrap();
         for name in [
             "b.PDF",
             "a.pdf",
             "ignore.tex",
+            "photo.PNG",
+            "vector.svg",
             "chapter/nested.pdf",
             "chapter/source.typ",
         ] {
@@ -753,13 +771,18 @@ mod tests {
         }
         let mut entries = Vec::new();
         append_directory(dir.path(), 0, &BTreeSet::new(), &mut entries).unwrap();
-        assert_eq!(entries.len(), 3);
+        assert_eq!(entries.len(), 5);
         assert!(entries[0].directory);
         assert!(entries[1].path.ends_with("a.pdf"));
+        assert!(entries[2].path.ends_with("photo.PNG"));
+        assert!(entries[3].path.ends_with("vector.svg"));
+        assert!(is_image(&dir.path().join("photo.PNG")));
+        assert!(is_image(&dir.path().join("VECTOR.SVG")));
+        assert!(!is_image(&dir.path().join("a.pdf")));
         let expanded = BTreeSet::from([dir.path().join("chapter")]);
         entries.clear();
         append_directory(dir.path(), 0, &expanded, &mut entries).unwrap();
-        assert_eq!(entries.len(), 5);
+        assert_eq!(entries.len(), 7);
         assert!(entries[1].path.ends_with("nested.pdf"));
         assert!(entries[2].path.ends_with("source.typ"));
     }
@@ -797,7 +820,7 @@ mod tests {
         if let Ok(path) = std::env::var("LEAFVIEW_PANEL_SNAPSHOT") {
             std::fs::write(path, &rendered).unwrap();
         }
-        assert!(rendered.contains("PDF tree"));
+        assert!(rendered.contains("Files"));
         assert!(rendered.contains("Recent"));
         assert!(rendered.contains("Research notes.pdf"));
         assert!(!rendered.contains("Ctrl+"));
@@ -821,6 +844,30 @@ mod tests {
         let active = tree_entry_style(&entry, current, true, false, Some(3));
         assert!(active.bg.is_some());
         assert_eq!(active.fg, colors[1]);
+    }
+    #[test]
+    fn image_entries_have_their_own_color() {
+        let png = Entry {
+            path: PathBuf::from("/library/photo.png"),
+            depth: 1,
+            directory: false,
+            recent: false,
+        };
+        let jpg = Entry {
+            path: PathBuf::from("/library/scan.JPEG"),
+            depth: 1,
+            directory: false,
+            recent: false,
+        };
+        let current = Path::new("/elsewhere/a.pdf");
+        assert_eq!(
+            tree_entry_style(&png, current, false, false, None).fg,
+            Some(IMAGE_COLOR)
+        );
+        assert_eq!(
+            tree_entry_style(&jpg, current, false, false, None).fg,
+            Some(IMAGE_COLOR)
+        );
     }
     #[test]
     fn folder_pdf_scan_distinguishes_nested_empty_and_unknown() {

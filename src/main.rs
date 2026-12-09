@@ -9,6 +9,7 @@ mod document;
 #[cfg(feature = "editor")]
 mod editor;
 mod files;
+mod images;
 mod keybindings;
 mod kitty;
 #[cfg(test)]
@@ -90,6 +91,10 @@ struct App {
     doc: Arc<Document>,
     view: View,
     source: PathBuf,
+    /// The in-flight `opener` request came from the file tree; images opened
+    /// there keep keyboard focus in the tree so the next file can be flipped
+    /// to immediately.
+    tree_open: bool,
     font_width: u32,
     font_height: u32,
     viewport: Viewport,
@@ -353,6 +358,7 @@ impl App {
                 .is_ok()
         {
             self.opening = true;
+            self.tree_open = false;
         }
         self.dirty = true;
     }
@@ -611,6 +617,7 @@ impl App {
                                 ))
                             }
                         } else {
+                            self.tree_open = false;
                             self.opener
                                 .input
                                 .as_ref()
@@ -745,11 +752,7 @@ impl App {
         if self.files.focused && self.files.width(self.terminal_size.width) > 0 {
             if let Some(path) = self.files.key(key) {
                 #[cfg(feature = "editor")]
-                if self.browser_editor
-                    && !path
-                        .extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
-                {
+                if self.browser_editor && is_typst(&path) {
                     self.choose_file(path, picker::Target::Editor);
                     return false;
                 }
@@ -774,7 +777,8 @@ impl App {
                         .is_ok()
                     {
                         self.opening = true;
-                        self.files.notice = Some("Opening PDF…".into());
+                        self.tree_open = true;
+                        self.files.notice = Some("Opening…".into());
                     }
                 }
             }
@@ -1647,8 +1651,18 @@ fn ui(f: &mut Frame<'_>, app: &mut App) {
             .unwrap_or(app.source.as_os_str())
             .to_string_lossy(),
     );
+    let (kind_label, dims) = match (&app.doc.kind, app.doc.pixels) {
+        (document::DocumentKind::Pdf, _) => ("PDF", String::new()),
+        (document::DocumentKind::Image(kind), pixels) => {
+            let label = match kind {
+                document::ImageKind::Raster => "Image",
+                document::ImageKind::Svg => "SVG",
+            };
+            (label, pixels.map_or_else(String::new, |(w, h)| format!(" · {w}×{h}")))
+        }
+    };
     let title = format!(
-        "PDF · {name} · {}/{} · {:.0}%{} · ▾ F3",
+        "{kind_label} · {name}{dims} · {}/{} · {:.0}%{} · ▾ F3",
         app.displayed
             .as_ref()
             .filter(|g| g.document_id == app.doc.id)
@@ -2138,6 +2152,7 @@ fn viewer_loop(
         compile_millis: 0,
         source: path,
         view: initial_view,
+        tree_open: false,
         doc: doc.clone(),
         font_width: u32::from(font.width.max(1)),
         font_height: u32::from(font.height.max(1)),
@@ -2305,8 +2320,13 @@ fn viewer_loop(
         app.consume();
         if let Ok((path, result)) = app.opener.output.try_recv() {
             app.opening = false;
+            let from_tree = std::mem::take(&mut app.tree_open);
             match result {
                 Ok(doc) => {
+                    // An image opened from the tree keeps the tree focused so
+                    // the next file can be selected and flipped to at once.
+                    let keep_tree_focus =
+                        from_tree && matches!(doc.kind, document::DocumentKind::Image(_));
                     #[cfg(feature = "typst")]
                     {
                         app.live.take();
@@ -2325,11 +2345,11 @@ fn viewer_loop(
                     app.error = app.doc.links.error.clone();
                     app.files.notice = None;
                     app.files.record(&app.source);
-                    app.files.focused = false;
+                    app.files.focused = keep_tree_focus;
                     app.jump.clear();
                     app.schedule();
                 }
-                Err(error) => app.files.notice = Some(format!("Cannot open PDF: {error:#}")),
+                Err(error) => app.files.notice = Some(format!("Cannot open: {error:#}")),
             }
             app.dirty = true;
         }
@@ -2512,7 +2532,7 @@ fn main() -> Result<()> {
         match (args.next(), args.next(), args.next(), args.next()) {
             (Some(mode), Some(path), None, None) if mode == "typst" => (PathBuf::from(path), true),
             (Some(path), None, None, None) if path == "--help" || path == "-h" => {
-                println!("Usage: leafview [file.pdf|directory]\n       leafview [typst] <file.typ> [OPTIONS]\n\nWithout arguments, browse PDF/Typst files in the current directory.");
+                println!("Usage: leafview [file.pdf|image|directory]\n       leafview [typst] <file.typ> [OPTIONS]\n\nWithout arguments, browse PDF/Typst/image files in the current directory.");
                 return Ok(());
             }
             (Some(path), None, None, None) => {
@@ -2522,7 +2542,7 @@ fn main() -> Result<()> {
             (None, None, None, None) => (env::current_dir()?, false),
             _ => {
                 eprintln!(
-                "Usage: leafview [file.pdf|directory]\n       leafview [typst] <file.typ> [OPTIONS]\n\nRequires Poppler: sudo apt install poppler-utils"
+                "Usage: leafview [file.pdf|image|directory]\n       leafview [typst] <file.typ> [OPTIONS]\n\nRequires Poppler: sudo apt install poppler-utils"
             );
                 std::process::exit(2)
             }
