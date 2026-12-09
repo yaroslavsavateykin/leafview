@@ -95,6 +95,7 @@ struct App {
     /// there keep keyboard focus in the tree so the next file can be flipped
     /// to immediately.
     tree_open: bool,
+    pending_tree_preview: Option<PathBuf>,
     font_width: u32,
     font_height: u32,
     viewport: Viewport,
@@ -756,31 +757,8 @@ impl App {
                     self.choose_file(path, picker::Target::Editor);
                     return false;
                 }
-                if !self.opening && !self.reload_pending {
-                    if is_typst(&path) {
-                        #[cfg(feature = "typst")]
-                        if let Err(e) = self.open_typst(&path) {
-                            self.files.notice = Some(format!("{e:#}"));
-                        }
-                        #[cfg(not(feature = "typst"))]
-                        {
-                            self.files.notice = Some(
-                                "Typst support is not enabled; build with --features typst".into(),
-                            );
-                        }
-                    } else if self
-                        .opener
-                        .input
-                        .as_ref()
-                        .unwrap()
-                        .try_send((path, self.doc.revision + 1))
-                        .is_ok()
-                    {
-                        self.opening = true;
-                        self.tree_open = true;
-                        self.files.notice = Some("Opening…".into());
-                    }
-                }
+                self.pending_tree_preview = Some(path);
+                self.flush_tree_preview();
             }
             self.dirty = true;
             return false;
@@ -889,6 +867,28 @@ impl App {
             self.dirty = true;
         }
         false
+    }
+    fn flush_tree_preview(&mut self) {
+        if self.opening || self.reload_pending { return; }
+        let Some(path) = self.pending_tree_preview.take() else { return; };
+        if path == self.source { return; }
+        if is_typst(&path) {
+            #[cfg(feature = "typst")]
+            {
+                let focused = self.files.focused;
+                if let Err(e) = self.open_typst(&path) {
+                    self.files.notice = Some(format!("{e:#}"));
+                }
+                self.files.focused = focused;
+            }
+            #[cfg(not(feature = "typst"))]
+            { self.files.notice = Some("Build with --features typst".into()); }
+        } else if self.opener.input.as_ref().unwrap().try_send((path, self.doc.revision + 1)).is_ok() {
+            self.opening = true;
+            self.tree_open = true;
+            self.files.notice = Some("Opening…".into());
+        }
+        self.dirty = true;
     }
     #[cfg(feature = "typst")]
     fn open_typst(&mut self, path: &Path) -> Result<()> {
@@ -2153,6 +2153,7 @@ fn viewer_loop(
         source: path,
         view: initial_view,
         tree_open: false,
+        pending_tree_preview: None,
         doc: doc.clone(),
         font_width: u32::from(font.width.max(1)),
         font_height: u32::from(font.height.max(1)),
@@ -2321,12 +2322,10 @@ fn viewer_loop(
         if let Ok((path, result)) = app.opener.output.try_recv() {
             app.opening = false;
             let from_tree = std::mem::take(&mut app.tree_open);
+            if !(from_tree && app.pending_tree_preview.is_some()) {
             match result {
                 Ok(doc) => {
-                    // An image opened from the tree keeps the tree focused so
-                    // the next file can be selected and flipped to at once.
-                    let keep_tree_focus =
-                        from_tree && matches!(doc.kind, document::DocumentKind::Image(_));
+                    let keep_tree_focus = from_tree && app.files.focused;
                     #[cfg(feature = "typst")]
                     {
                         app.live.take();
@@ -2351,8 +2350,10 @@ fn viewer_loop(
                 }
                 Err(error) => app.files.notice = Some(format!("Cannot open: {error:#}")),
             }
+            }
             app.dirty = true;
         }
+        app.flush_tree_preview();
         if app.source != watched_path {
             if is_typst(&app.source) {
                 watcher = None;

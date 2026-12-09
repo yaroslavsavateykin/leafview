@@ -278,6 +278,7 @@ impl Files {
             }
             return None;
         }
+        let previous = self.selected;
         match key.code {
             KeyCode::Down | KeyCode::Char('j') => {
                 self.selected = (self.selected + 1).min(self.entries.len().saturating_sub(1))
@@ -333,6 +334,9 @@ impl Files {
                 }
             }
             _ => {}
+        }
+        if self.selected != previous {
+            return self.entries.get(self.selected).filter(|entry| !entry.directory).map(|entry| entry.path.clone());
         }
         None
     }

@@ -94,12 +94,14 @@ fn raster_svg(path: &Path, width: u32, cancelled: &impl Fn() -> bool) -> Result<
         anyhow::bail!("cancelled");
     }
     let size = tree.size();
-    let scale = f64::from(width) / f64::from(size.width());
-    let height = (f64::from(size.height()) * scale).round().clamp(1., 3400. * 4.) as u32;
+    let scale = (f64::from(width) / f64::from(size.width()))
+        .min(13600. / f64::from(size.height()));
+    let width = (f64::from(size.width()) * scale).round().clamp(1., 3400.) as u32;
+    let height = (f64::from(size.height()) * scale).round().clamp(1., 13600.) as u32;
     let mut pixmap = tiny_skia::Pixmap::new(width, height).context("allocate SVG pixmap")?;
     resvg::render(
         &tree,
-        tiny_skia::Transform::default(),
+        tiny_skia::Transform::from_scale(scale as f32, scale as f32),
         &mut pixmap.as_mut(),
     );
     image::RgbaImage::from_raw(width, height, pixmap.take())
@@ -113,7 +115,10 @@ pub fn probe(kind: ImageKind, path: &Path) -> Result<(f64, Option<(u32, u32)>)> 
     match kind {
         ImageKind::Raster => {
             let (width, height) =
-                image::image_dimensions(path).context("read image dimensions")?;
+                ImageReader::new(BufReader::new(std::fs::File::open(path)?))
+                    .with_guessed_format()?
+                    .into_dimensions()
+                    .context("read image dimensions")?;
             if width == 0 || height == 0 {
                 anyhow::bail!("image has zero dimensions");
             }
