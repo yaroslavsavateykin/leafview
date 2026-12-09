@@ -43,7 +43,7 @@ pub fn picker() -> Result<Picker> {
     let mut picker = query_picker(timeout).unwrap_or_else(|_| Picker::halfblocks());
     // Explicit opt-in only: SSH environment variables do not prove that the
     // client implements Unicode Kitty placements. Never force it automatically.
-    if mode == "kitty" {
+    if mode == "kitty" || (mode != "native" && std::env::var("TERM").is_ok_and(|term| term == "xterm-kitty")) {
         picker.set_protocol_type(ProtocolType::Kitty);
     }
     Ok(picker)
@@ -77,7 +77,7 @@ fn query_picker(timeout: Duration) -> Result<Picker> {
     let mut parser = Parser::new();
     let mut protocol = None;
     let mut font = None;
-    'query: loop {
+    loop {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
             break;
@@ -111,11 +111,20 @@ fn query_picker(timeout: Duration) -> Result<Picker> {
                 Response::CellSize(Some((width, height))) => {
                     font = Some(FontSize::new(width, height))
                 }
-                Response::Status => break 'query,
+                // An inner tmux can answer the status query before the outer
+                // terminal's graphics response arrives over SSH.
+                Response::Status if protocol.is_some() && font.is_some() => return negotiated_picker(protocol, font),
+                Response::Status => {},
                 _ => {}
             }
         }
     }
+    negotiated_picker(protocol, font)
+}
+
+#[cfg(target_os = "linux")]
+fn negotiated_picker(protocol: Option<ProtocolType>, font: Option<ratatui_image::FontSize>) -> Result<Picker> {
+    use ratatui_image::FontSize;
     let font = font.unwrap_or_else(|| {
         crossterm::terminal::window_size()
             .ok()
